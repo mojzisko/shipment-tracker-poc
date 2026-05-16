@@ -23,20 +23,191 @@ sqlite.pragma("journal_mode = WAL");
 export const rawDb = sqlite; // raw better-sqlite3 handle for direct SQL
 export const db = drizzle(sqlite);
 
-// ─── Lightweight schema migration ───────────────────────────────────
-// SQLite is permissive about adding nullable columns to existing tables.
-// We use ALTER TABLE ... ADD COLUMN with a try/catch so the call is idempotent
-// (the second run no-ops because the column already exists).
+// ─── Bootstrap: create all tables if they don't exist ──────────────────
+// A fresh clone has no data.db at all. We create everything from scratch using
+// IF NOT EXISTS so the same boot sequence is safe on an existing populated DB.
+sqlite.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS shipment_edits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    job_key TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS invoice_costs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_number TEXT NOT NULL,
+    category TEXT NOT NULL,
+    est_amount TEXT NOT NULL DEFAULT '',
+    est_currency TEXT NOT NULL DEFAULT 'CZK',
+    real_amount TEXT NOT NULL DEFAULT '',
+    real_currency TEXT NOT NULL DEFAULT 'CZK',
+    invoice_number TEXT NOT NULL DEFAULT '',
+    vendor TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS invoice_additional_charges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_number TEXT NOT NULL,
+    invoice_number TEXT NOT NULL DEFAULT '',
+    vendor TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    est_amount TEXT NOT NULL DEFAULT '',
+    est_currency TEXT NOT NULL DEFAULT 'CZK',
+    real_amount TEXT NOT NULL DEFAULT '',
+    real_currency TEXT NOT NULL DEFAULT 'CZK',
+    sort_order INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS billing_settings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_number TEXT NOT NULL UNIQUE,
+    billing_currency TEXT NOT NULL DEFAULT 'CZK',
+    roe TEXT NOT NULL DEFAULT '1'
+  );
+
+  CREATE TABLE IF NOT EXISTS billing_overrides (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_number TEXT NOT NULL,
+    row_key TEXT NOT NULL,
+    billing_amount TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS generated_invoices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_number TEXT NOT NULL,
+    invoice_number TEXT NOT NULL UNIQUE,
+    invoice_type TEXT NOT NULL,
+    billing_currency TEXT NOT NULL,
+    total_amount TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS quotes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    quote_number TEXT NOT NULL UNIQUE,
+    data TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS shipment_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_number TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT 'User',
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS shipment_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_number TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    completed INTEGER NOT NULL DEFAULT 0,
+    completed_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS shipment_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_number TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    file_type TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS app_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL UNIQUE,
+    password TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS automation_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_number TEXT NOT NULL,
+    rule_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    triggered_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS wh_tasks (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL DEFAULT 'Import',
+    priority TEXT NOT NULL DEFAULT 'Medium',
+    status TEXT NOT NULL DEFAULT 'Pending',
+    assignee TEXT NOT NULL DEFAULT '',
+    due_date TEXT NOT NULL DEFAULT '',
+    cargo TEXT NOT NULL DEFAULT '',
+    weight TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS wh_task_json_data (
+    task_id TEXT NOT NULL,
+    section TEXT NOT NULL,
+    data TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (task_id, section)
+  );
+
+  CREATE TABLE IF NOT EXISTS wh_job_counter (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    next_num INTEGER NOT NULL DEFAULT 1
+  );
+
+  CREATE TABLE IF NOT EXISTS wh_deleted_ids (
+    job_id TEXT PRIMARY KEY
+  );
+`);
+
+// ─── Idempotent column-level migrations ─────────────────────────
 function safeAddColumn(table: string, columnDef: string) {
   try {
     sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`);
   } catch (err) {
-    // "duplicate column name" means the column already exists — ignore.
     const msg = (err as Error)?.message || "";
     if (!/duplicate column|already exists/i.test(msg)) throw err;
   }
 }
 safeAddColumn("billing_settings", `quote_ref TEXT DEFAULT ''`);
+safeAddColumn("shipment_tasks", `completed_by TEXT`);
+
+// ─── Seed default users on a fresh database ───────────────────────
+// Only inserts when the app_users table is completely empty — leaves any
+// existing users (and their potentially rotated passwords) alone.
+const userCount = (sqlite.prepare("SELECT COUNT(*) AS c FROM app_users").get() as { c: number }).c;
+if (userCount === 0) {
+  const now = new Date().toISOString();
+  const seed = sqlite.prepare(
+    "INSERT INTO app_users (email, password, display_name, role, created_at) VALUES (?, ?, ?, ?, ?)"
+  );
+  const seedUsers: Array<[string, string, string, string]> = [
+    ["lukas@ourfuture.biz",  "Wjj7AkeRr-ICruJ%zaBuKx", "Lukas",  "admin"],
+    ["ad@ourfuture.biz",     "Zt8&hQw3LcY6bF",         "Admin",  "admin"],
+    ["martin@ourfuture.biz", "Rw3&mZp8KxJ5Vn",         "Martin", "user"],
+    ["marek@ourfuture.biz",  "Vx7#nKq4RwL9Tp",         "Marek",  "user"],
+    ["eva@ourfuture.biz",    "Kx9#vNp4RmW7eJ",         "Eva",    "user"],
+    ["monca@ourfuture.biz",  "Pj7$wNx3KrL8mQ",         "Monca",  "user"],
+  ];
+  const tx = sqlite.transaction((rows: typeof seedUsers) => {
+    for (const [email, pw, name, role] of rows) seed.run(email, pw, name, role, now);
+  });
+  tx(seedUsers);
+  console.log(`[db] seeded ${seedUsers.length} default users`);
+}
+
+// Ensure the warehouse counter row exists
+sqlite.exec(`INSERT OR IGNORE INTO wh_job_counter (id, next_num) VALUES (1, 1)`);
 
 export interface IStorage {
   getUser(id: number): Promise<User | undefined>;
